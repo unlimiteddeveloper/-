@@ -2,3 +2,4 @@ flask
 requests
 line-bot-sdk
 gunicorn
+beautifulsoup4
