@@ -16,4 +16,4 @@ def get_rates():
     # 實際部署時請替換為正確的網頁爬蟲邏輯
     taishin_rate = "32.85"
     mega_rate = "32.90"
-    return f"【臺新銀行】美金匯率: {taishin_rate}\n【兆豐銀行】美金匯率: {mega_rate}
+    return f"【臺新銀行】美金匯率: {taishin_rate}，【兆豐銀行】美金匯率: {mega_rate}"
