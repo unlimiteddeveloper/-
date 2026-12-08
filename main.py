@@ -15,7 +15,7 @@ def get_rates():
     # 2. 補齊結尾引號（實際部署時再替換為真實爬蟲邏輯）
     taishin_rate = "32.85"
     mega_rate = "32.90"
-    return f"【臺新銀行】美金匯率: {taishin_rate}\n【兆豐銀行】美金匯率: {mega_rate}"
+    return f"【台新銀行】美金匯率: {taishin_rate}\n【兆豐銀行】美金匯率: {mega_rate}"
 
 
 # 3. 補上 LINE Webhook 接收端點
