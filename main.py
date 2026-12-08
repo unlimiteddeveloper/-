@@ -43,3 +43,41 @@ def _load_saved_cache() -> dict:
 
 
 def _save_cache(data: dict) -> None:
+    try:
+        with open(CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as exc:
+        print(f"[快取寫入失敗] {exc}")
+
+
+def _to_float(val) -> float | None:
+    if val is None:
+        return None
+    s = str(val).replace(",", "").replace("+", "").strip()
+    if not s or s in ("--", "-", "X", "N/A"):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _get_twse_stock_codes() -> list[tuple[str, str]]:
+    resp = requests.get(TWSE_LIST_URL, headers=HEADERS, timeout=15)
+    resp.raise_for_status()
+    rows = resp.json()
+    if not isinstance(rows, list):
+        raise ValueError("TWSE 股票清單格式非清單")
+
+    codes = []
+    for row in rows:
+        code = str(row.get("Code", "")).strip()
+        name = str(row.get("Name", "")).strip()
+        if code and name and code.isalnum():
+            codes.append((code, name))
+    return codes
+
+
+def fetch_intraday_top_gainers(min_pct: float = MIN_GAIN_PCT) -> list[dict]:
+    stock_list = _get_twse_stock_codes()
+    if not stock_list
