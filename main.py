@@ -24,6 +24,7 @@ HEADERS = {
         "Chrome/124.0.0.0 Safari/537.36"
     ),
     "Accept": "application/json, text/html, */*;q=0.8",
+    "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
 }
 
 
@@ -46,9 +47,8 @@ def _save_rates(data: dict) -> None:
 
 
 def _extract_usd_twd_numbers(raw_text: str) -> list[str]:
-    nums = NUM_PATTERN.findall(raw_text)
     valid = []
-    for n in nums:
+    for n in NUM_PATTERN.findall(raw_text):
         try:
             val = float(n)
             if 25.0 <= val <= 40.0:
@@ -58,19 +58,40 @@ def _extract_usd_twd_numbers(raw_text: str) -> list[str]:
     return valid
 
 
-def fetch_html_usd_rate(url: str) -> str:
-    resp = requests.get(url, headers=HEADERS, timeout=10)
-    resp.raise_for_status()
-    resp.encoding = resp.apparent_encoding or "utf-8"
-
-    soup = BeautifulSoup(resp.text, "html.parser")
-    for el in soup.select("tr, li, .rate-row, .currency-row"):
+def _parse_html_for_usd(html: str) -> str | None:
+    soup = BeautifulSoup(html, "html.parser")
+    for el in soup.select("tr, li, div, p, span, td"):
         text = el.get_text(" ", strip=True)
-        if ("美金" in text or "USD" in text) and len(text) <= 250:
+        if ("美金" in text or "美元" in text or "USD" in text) and len(text) <= 220:
             nums = _extract_usd_twd_numbers(text)
             if nums:
                 return " / ".join(nums[:2])
-    raise ValueError("未在靜態 HTML 中找到美金匯率數值")
+    return None
+
+
+def fetch_bank_usd_rate(name: str, urls: list[str]) -> str:
+    last_err = None
+    for url in urls:
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=12)
+            resp.raise_for_status()
+            resp.encoding = resp.apparent_encoding or "utf-8"
+
+            # 若回傳本身是 JSON，嘗試在文字中找 USD 附近數值
+            content_type = resp.headers.get("Content-Type", "")
+            if "application/json" in content_type or resp.text.lstrip().startswith(("{", "[")):
+                nums = _extract_usd_twd_numbers(resp.text)
+                if nums:
+                    return " / ".join(nums[:2])
+
+            parsed = _parse_html_for_usd(resp.text)
+            if parsed:
+                return parsed
+        except Exception as exc:
+            last_err = exc
+            print(f"[{name}] 抓取 {url} 失敗: {exc}")
+
+    raise ValueError(f"{name} 無法取得美金匯率 ({last_err})")
 
 
 def get_rates() -> str:
@@ -80,11 +101,16 @@ def get_rates() -> str:
     sources = {
         "taishin": {
             "name": "台新銀行",
-            "url": "https://www.taishinbank.com.tw/TSB/personal/deposit/lookup/realtime/",
+            "urls": [
+                "https://www.taishinbank.com.tw/TSB/personal/deposit/lookup/realtime/",
+            ],
         },
         "mega": {
             "name": "兆豐銀行",
-            "url": "https://www.megabank.com.tw/personal/savings/foreign-service/forex",
+            "urls": [
+                "https://www.megabank.com.tw/personal/savings/foreign-service/forex",
+                "https://www.megabank.com.tw/personal/fund/forex/foreign-exchange-rate",
+            ],
         },
     }
 
@@ -94,11 +120,12 @@ def get_rates() -> str:
     for key, cfg in sources.items():
         prev_entry = saved.get(key)
         try:
-            current_val = fetch_html_usd_rate(cfg["url"])
+            current_val = fetch_bank_usd_rate(cfg["name"], cfg["urls"])
             saved[key] = {"rate": current_val, "updated_at": now_str}
             updated_any = True
             output_lines.append(f"【{cfg['name']}】美金匯率: {current_val}（即時）")
-        except Exception:
+        except Exception as exc:
+            print(f"[{cfg['name']}] 最終未抓到新資料: {exc}")
             if prev_entry and prev_entry.get("rate"):
                 last_val = prev_entry["rate"]
                 last_time = prev_entry.get("updated_at", "先前紀錄")
