@@ -1,218 +1,56 @@
-import json
-import os
-import time
-from datetime import datetime
-from flask import Flask, abort, request
-from linebot import LineBotApi, WebhookHandler
-from linebot.exceptions import InvalidSignatureError
-from linebot.models import MessageEvent, TextMessage, TextSendMessage
-import requests
+from datetime import timedelta
 
-app = Flask(__name__)
-
-line_bot_api = LineBotApi(os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", ""))
-handler = WebhookHandler(os.environ.get("LINE_CHANNEL_SECRET", ""))
-
-CACHE_FILE = "latest_rates.json"
-TWSE_LIST_URL = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
-TWSE_MIS_URL = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp"
-
-MIN_GAIN_PCT = 9.0
-MAX_DISPLAY_ITEMS = 20
-BATCH_SIZE = 80
-
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Accept": "application/json, text/plain, */*;q=0.8",
-    "Referer": "https://mis.twse.com.tw/stock/fibest.jsp",
-}
+TWSE_STOCK_DAY_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY"
 
 
-def _load_saved_cache() -> dict:
-    if os.path.exists(CACHE_FILE):
-        try:
-            with open(CACHE_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception as exc:
-            print(f"[快取讀取失敗] {exc}")
-    return {}
+def _month_str(dt: datetime, offset_months: int = 0) -> str:
+    year = dt.year
+    month = dt.month + offset_months
+    while month <= 0:
+        month += 12
+        year -= 1
+    while month > 12:
+        month -= 12
+        year += 1
+    return f"{year:04d}{month:02d}01"
 
 
-def _save_cache(data: dict) -> None:
-    try:
-        with open(CACHE_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception as exc:
-        print(f"[快取寫入失敗] {exc}")
+def _get_prev_5days_max_lots(sess: requests.Session, code: str) -> float | None:
+    """取得股票過去 5 個交易日（不含今天）的最高成交量（單位：張）。"""
+    today_str = datetime.now().strftime("%Y/%m/%d")
+    daily_lots: list[float] = []
 
-
-def _to_float(val) -> float | None:
-    if val is None:
-        return None
-    s = str(val).replace(",", "").replace("+", "").strip()
-    if not s or s in ("--", "-", "X", "N/A"):
-        return None
-    try:
-        return float(s)
-    except ValueError:
-        return None
-
-
-def _get_twse_stock_codes() -> list[tuple[str, str]]:
-    resp = requests.get(TWSE_LIST_URL, headers=HEADERS, timeout=15)
-    resp.raise_for_status()
-    rows = resp.json()
-    if not isinstance(rows, list):
-        raise ValueError("TWSE 股票清單格式非清單")
-
-    codes = []
-    for row in rows:
-        code = str(row.get("Code", "")).strip()
-        name = str(row.get("Name", "")).strip()
-        if code and name and code.isalnum():
-            codes.append((code, name))
-    return codes
-
-
-def fetch_intraday_top_gainers(min_pct: float = MIN_GAIN_PCT) -> list[dict]:
-    stock_list = _get_twse_stock_codes()
-    if not stock_list:
-        raise ValueError("無法取得上市股票代號清單")
-
-    name_map = dict(stock_list)
-    all_codes = [c for c, _ in stock_list]
-    results = []
-
-    with requests.Session() as sess:
-        sess.headers.update(HEADERS)
-        try:
-            sess.get("https://mis.twse.com.tw/stock/fibest.jsp", timeout=10)
-        except Exception as exc:
-            print(f"[MIS 預熱警告] {exc}")
-
-        for i in range(0, len(all_codes), BATCH_SIZE):
-            batch = all_codes[i : i + BATCH_SIZE]
-            ex_ch = "|".join(f"tse_{code}.tw" for code in batch)
-            try:
-                resp = sess.get(
-                    TWSE_MIS_URL,
-                    params={"ex_ch": ex_ch, "json": "1", "delay": "0"},
-                    timeout=12,
-                )
-                resp.raise_for_status()
-                payload = resp.json()
-                msg_array = payload.get("msgArray") or []
-
-                for item in msg_array:
-                    code = str(item.get("c") or "").strip()
-                    name = str(item.get("n") or name_map.get(code) or "").strip()
-                    prev_close = _to_float(item.get("y"))
-                    last_trade = _to_float(item.get("z"))
-                    cur_price = last_trade if last_trade is not None else prev_close
-
-                    if not code or not name or prev_close is None or prev_close <= 0 or cur_price is None:
-                        continue
-
-                    gain_pct = ((cur_price - prev_close) / prev_close) * 100.0
-                    if gain_pct >= min_pct:
-                        results.append(
-                            {
-                                "code": code,
-                                "name": name,
-                                "price": cur_price,
-                                "gain_pct": gain_pct,
-                            }
-                        )
-            except Exception as exc:
-                print(f"[MIS 批次 {i // BATCH_SIZE + 1} 失敗] {exc}")
-
-            if i + BATCH_SIZE < len(all_codes):
-                time.sleep(0.25)
-
-    results.sort(key=lambda x: x["gain_pct"], reverse=True)
-    return results
-
-
-def _format_intraday_message(items: list[dict], updated_at: str, is_cached: bool) -> str:
-    tag = "（快取備援）" if is_cached else "（盤中即時）"
-    header = f"【上市即時漲幅 ≥ {MIN_GAIN_PCT:.0f}%】共 {len(items)} 檔{tag}"
-    if not items:
-        return f"{header}\n目前無符合漲幅 ≥ {MIN_GAIN_PCT:.0f}% 的上市股票\n查詢時間：{updated_at}"
-
-    shown = items[:MAX_DISPLAY_ITEMS]
-    lines = [header]
-    for item in shown:
-        lines.append(
-            f"{item['code']} {item['name']} {item['price']:.2f} +{item['gain_pct']:.2f}%"
-        )
-
-    if len(items) > MAX_DISPLAY_ITEMS:
-        lines.append(f"...（僅顯示前 {MAX_DISPLAY_ITEMS} 檔，共 {len(items)} 檔）")
-
-    lines.append(f"查詢時間：{updated_at}")
-    return "\n".join(lines)
-
-
-def get_intraday_gainers_reply() -> str:
-    cache = _load_saved_cache()
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    prev = cache.get("twse_intraday_9pct")
-
-    try:
-        items = fetch_intraday_top_gainers(MIN_GAIN_PCT)
-        cache["twse_intraday_9pct"] = {
-            "items": items,
-            "updated_at": now_str,
+    for month_offset in (0, -1):
+        params = {
+            "date": _month_str(datetime.now(), month_offset),
+            "stockNo": code,
+            "response": "json",
         }
-        _save_cache(cache)
-        return _format_intraday_message(items, now_str, is_cached=False)
-    except Exception as exc:
-        print(f"[盤中抓取失敗] {exc}")
-        if prev and isinstance(prev.get("items"), list):
-            return _format_intraday_message(
-                prev["items"],
-                prev.get("updated_at", "先前紀錄"),
-                is_cached=True,
-            )
-        return "目前暫無可用盤中漲幅資料，請稍後再試。"
+        try:
+            resp = sess.get(TWSE_STOCK_DAY_URL, params=params, timeout=10)
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("stat") != "OK":
+                continue
 
+            for row in data.get("data") or []:
+                # row[0]: 日期(民國年, 如 115/12/08), row[1]: 成交股數
+                roc_date = str(row[0]).strip()
+                parts = roc_date.split("/")
+                if len(parts) == 3 and parts[0].isdigit():
+                    ad_date = f"{int(parts[0]) + 1911:04d}/{parts[1]}/{parts[2]}"
+                    if ad_date >= today_str:
+                        continue  # 排除今天或未來日期，只取歷史已收盤交易日
+                shares = _to_float(row[1])
+                if shares is not None and shares > 0:
+                    daily_lots.append(shares / 1000.0)
+        except Exception as exc:
+            print(f"[歷史量查詢失敗 {code} offset={month_offset}] {exc}")
 
-@app.route("/", methods=["GET", "HEAD"])
-def index():
-    return "OK", 200
+        if len(daily_lots) >= 5:
+            break
+        time.sleep(0.2)
 
-
-@app.route("/callback", methods=["POST"])
-def callback():
-    signature = request.headers.get("X-Line-Signature", "")
-    body = request.get_data(as_text=True)
-
-    try:
-        handler.handle(body, signature)
-    except InvalidSignatureError:
-        abort(400)
-
-    return "OK"
-
-
-@handler.add(MessageEvent, message=TextMessage)
-def handle_message(event):
-    text = event.message.text.strip()
-    if text in ["漲停", "9", "漲幅", "上市", "即時", "匯率查詢", "美金"]:
-        reply_text = get_intraday_gainers_reply()
-    else:
-        reply_text = "請輸入「漲停」、「9%」或「即時」查詢上市盤中漲幅 ≥ 9% 股票。"
-
-    line_bot_api.reply_message(
-        event.reply_token,
-        TextSendMessage(text=reply_text),
-    )
-
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
+    if len(daily_lots) < 5:
+        return None  # 不足 5 個歷史交易日資料時保守略過
+    return max(daily_lots[-5:])
