@@ -162,10 +162,10 @@ def callback():
 @handler.add(MessageEvent, message=TextMessage)
 def handle_message(event):
     text = event.message.text.strip()
-    if text in ["漲停", "9%", "漲幅", "上市", "匯率查詢", "美金"]:
+    if text in ["漲停", "9", "漲幅", "上市", "匯率查詢", "美金"]:
         reply_text = get_twse_gainers_reply()
     else:
-        reply_text = "請輸入「漲停」或「9%」查詢上市漲幅 ≥ 9% 股票。"
+        reply_text = "請輸入「漲停」或「9」查詢上市漲幅 ≥ 9% 股票。"
 
     line_bot_api.reply_message(
         event.reply_token,
