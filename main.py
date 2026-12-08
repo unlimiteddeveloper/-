@@ -1,6 +1,8 @@
 import json
 import os
+import re
 from datetime import datetime
+from bs4 import BeautifulSoup
 from flask import Flask, abort, request
 from linebot import LineBotApi, WebhookHandler
 from linebot.exceptions import InvalidSignatureError
@@ -13,6 +15,17 @@ line_bot_api = LineBotApi(os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", ""))
 handler = WebhookHandler(os.environ.get("LINE_CHANNEL_SECRET", ""))
 
 CACHE_FILE = "latest_rates.json"
+NUM_PATTERN = re.compile(r"\d+\.\d+")
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/html, */*;q=0.8",
+    "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
+}
 
 
 def _load_saved_rates() -> dict:
@@ -33,64 +46,94 @@ def _save_rates(data: dict) -> None:
         print(f"[快取寫入失敗] {exc}")
 
 
-def fetch_usd_to_twd() -> tuple[str, str]:
-    """
-    從穩定 JSON API 取得 USD -> TWD 即時匯率（收盤或非交易時段亦會回傳最新報價）。
-    回傳：(匯率字串, 來源名稱)
-    """
-    providers = [
-        (
-            "Frankfurter",
-            "https://api.frankfurter.app/latest?from=USD&to=TWD",
-            lambda d: f"{float(d['rates']['TWD']):.4f}",
-        ),
-        (
-            "Open-ER-API",
-            "https://open.er-api.com/v6/latest/USD",
-            lambda d: f"{float(d['rates']['TWD']):.4f}",
-        ),
-    ]
-
-    last_err = None
-    for name, url, parser in providers:
+def _extract_usd_buy_number(raw_text: str) -> str | None:
+    """從包含美金/USD 的文字中，抽出合理的買進匯率（第一個符合區間的數值）。"""
+    for n in NUM_PATTERN.findall(raw_text):
         try:
-            resp = requests.get(url, timeout=10)
+            val = float(n)
+            if 25.0 <= val <= 40.0:
+                return f"{val:.4f}"
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_buy_rate_from_html(html: str) -> str | None:
+    soup = BeautifulSoup(html, "html.parser")
+    # 優先找表格列或較短的資料區塊，避免抓到整頁外層
+    for el in soup.select("tr, li, div, p, span, td"):
+        text = el.get_text(" ", strip=True)
+        if ("美金" in text or "美元" in text or "USD" in text) and len(text) <= 220:
+            buy_rate = _extract_usd_buy_number(text)
+            if buy_rate:
+                return buy_rate
+    return None
+
+
+def fetch_bank_usd_buy_rate(name: str, urls: list[str]) -> str:
+    last_err = None
+    for url in urls:
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=12)
             resp.raise_for_status()
-            data = resp.json()
-            rate_str = parser(data)
-            return rate_str, name
+            resp.encoding = resp.apparent_encoding or "utf-8"
+
+            buy_rate = _parse_buy_rate_from_html(resp.text)
+            if buy_rate:
+                return buy_rate
         except Exception as exc:
             last_err = exc
-            print(f"[{name}] 抓取失敗: {exc}")
+            print(f"[{name}] 抓取 {url} 失敗: {exc}")
 
-    raise RuntimeError(f"所有匯率來源皆失敗: {last_err}")
+    raise ValueError(f"{name} 未取得美金買進匯率 ({last_err})")
 
 
 def get_rates() -> str:
     saved = _load_saved_rates()
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    prev = saved.get("usd_twd")
 
-    try:
-        rate_str, source_name = fetch_usd_to_twd()
-        saved["usd_twd"] = {
-            "rate": rate_str,
-            "source": source_name,
-            "updated_at": now_str,
-        }
+    banks = {
+        "taishin_buy": {
+            "name": "台新銀行",
+            "urls": [
+                "https://www.taishinbank.com.tw/TSB/personal/deposit/lookup/realtime/",
+            ],
+        },
+        "mega_buy": {
+            "name": "兆豐銀行",
+            "urls": [
+                "https://www.megabank.com.tw/personal/savings/foreign-service/forex",
+                "https://www.megabank.com.tw/",
+            ],
+        },
+    }
+
+    lines = []
+    updated = False
+
+    for key, cfg in banks.items():
+        prev = saved.get(key)
+        try:
+            buy_val = fetch_bank_usd_buy_rate(cfg["name"], cfg["urls"])
+            saved[key] = {
+                "rate": buy_val,
+                "updated_at": now_str,
+            }
+            updated = True
+            lines.append(f"【{cfg['name']}】美金買進匯率: {buy_val}（即時）")
+        except Exception as exc:
+            print(f"[{cfg['name']}] 抓不到新買進匯率: {exc}")
+            if prev and prev.get("rate"):
+                lines.append(
+                    f"【{cfg['name']}】美金買進匯率: {prev['rate']}（最後紀錄於 {prev.get('updated_at', '先前紀錄')}）"
+                )
+            else:
+                lines.append(f"【{cfg['name']}】美金買進匯率: 暫無可用資料")
+
+    if updated:
         _save_rates(saved)
-        return (
-            f"【美金兌台幣 (USD/TWD)】: {rate_str}（即時 / {source_name}）\n"
-            f"更新時間：{now_str}"
-        )
-    except Exception as exc:
-        print(f"[get_rates] 無法取得新匯率: {exc}")
-        if prev and prev.get("rate"):
-            return (
-                f"【美金兌台幣 (USD/TWD)】: {prev['rate']}（最後收盤/紀錄價格）\n"
-                f"最後紀錄時間：{prev.get('updated_at', '未知')}"
-            )
-        return "目前暫無可用匯率資料，請稍後再試。"
+
+    return "\n".join(lines)
 
 
 @app.route("/callback", methods=["POST"])
