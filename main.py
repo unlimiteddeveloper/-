@@ -1,8 +1,6 @@
 import json
 import os
-import re
 from datetime import datetime
-from bs4 import BeautifulSoup
 from flask import Flask, abort, request
 from linebot import LineBotApi, WebhookHandler
 from linebot.exceptions import InvalidSignatureError
@@ -15,17 +13,6 @@ line_bot_api = LineBotApi(os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", ""))
 handler = WebhookHandler(os.environ.get("LINE_CHANNEL_SECRET", ""))
 
 CACHE_FILE = "latest_rates.json"
-NUM_PATTERN = re.compile(r"\d+\.\d+")
-
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Accept": "application/json, text/html, */*;q=0.8",
-    "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
-}
 
 
 def _load_saved_rates() -> dict:
@@ -33,8 +20,8 @@ def _load_saved_rates() -> dict:
         try:
             with open(CACHE_FILE, "r", encoding="utf-8") as f:
                 return json.load(f)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[快取讀取失敗] {exc}")
     return {}
 
 
@@ -42,103 +29,68 @@ def _save_rates(data: dict) -> None:
     try:
         with open(CACHE_FILE, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[快取寫入失敗] {exc}")
 
 
-def _extract_usd_twd_numbers(raw_text: str) -> list[str]:
-    valid = []
-    for n in NUM_PATTERN.findall(raw_text):
-        try:
-            val = float(n)
-            if 25.0 <= val <= 40.0:
-                valid.append(n)
-        except ValueError:
-            continue
-    return valid
+def fetch_usd_to_twd() -> tuple[str, str]:
+    """
+    從穩定 JSON API 取得 USD -> TWD 即時匯率（收盤或非交易時段亦會回傳最新報價）。
+    回傳：(匯率字串, 來源名稱)
+    """
+    providers = [
+        (
+            "Frankfurter",
+            "https://api.frankfurter.app/latest?from=USD&to=TWD",
+            lambda d: f"{float(d['rates']['TWD']):.4f}",
+        ),
+        (
+            "Open-ER-API",
+            "https://open.er-api.com/v6/latest/USD",
+            lambda d: f"{float(d['rates']['TWD']):.4f}",
+        ),
+    ]
 
-
-def _parse_html_for_usd(html: str) -> str | None:
-    soup = BeautifulSoup(html, "html.parser")
-    for el in soup.select("tr, li, div, p, span, td"):
-        text = el.get_text(" ", strip=True)
-        if ("美金" in text or "美元" in text or "USD" in text) and len(text) <= 220:
-            nums = _extract_usd_twd_numbers(text)
-            if nums:
-                return " / ".join(nums[:2])
-    return None
-
-
-def fetch_bank_usd_rate(name: str, urls: list[str]) -> str:
     last_err = None
-    for url in urls:
+    for name, url, parser in providers:
         try:
-            resp = requests.get(url, headers=HEADERS, timeout=12)
+            resp = requests.get(url, timeout=10)
             resp.raise_for_status()
-            resp.encoding = resp.apparent_encoding or "utf-8"
-
-            # 若回傳本身是 JSON，嘗試在文字中找 USD 附近數值
-            content_type = resp.headers.get("Content-Type", "")
-            if "application/json" in content_type or resp.text.lstrip().startswith(("{", "[")):
-                nums = _extract_usd_twd_numbers(resp.text)
-                if nums:
-                    return " / ".join(nums[:2])
-
-            parsed = _parse_html_for_usd(resp.text)
-            if parsed:
-                return parsed
+            data = resp.json()
+            rate_str = parser(data)
+            return rate_str, name
         except Exception as exc:
             last_err = exc
-            print(f"[{name}] 抓取 {url} 失敗: {exc}")
+            print(f"[{name}] 抓取失敗: {exc}")
 
-    raise ValueError(f"{name} 無法取得美金匯率 ({last_err})")
+    raise RuntimeError(f"所有匯率來源皆失敗: {last_err}")
 
 
 def get_rates() -> str:
     saved = _load_saved_rates()
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    prev = saved.get("usd_twd")
 
-    sources = {
-        "taishin": {
-            "name": "台新銀行",
-            "urls": [
-                "https://www.taishinbank.com.tw/TSB/personal/deposit/lookup/realtime/",
-            ],
-        },
-        "mega": {
-            "name": "兆豐銀行",
-            "urls": [
-                "https://www.megabank.com.tw/personal/savings/foreign-service/forex",
-                "https://www.megabank.com.tw/personal/fund/forex/foreign-exchange-rate",
-            ],
-        },
-    }
-
-    output_lines = []
-    updated_any = False
-
-    for key, cfg in sources.items():
-        prev_entry = saved.get(key)
-        try:
-            current_val = fetch_bank_usd_rate(cfg["name"], cfg["urls"])
-            saved[key] = {"rate": current_val, "updated_at": now_str}
-            updated_any = True
-            output_lines.append(f"【{cfg['name']}】美金匯率: {current_val}（即時）")
-        except Exception as exc:
-            print(f"[{cfg['name']}] 最終未抓到新資料: {exc}")
-            if prev_entry and prev_entry.get("rate"):
-                last_val = prev_entry["rate"]
-                last_time = prev_entry.get("updated_at", "先前紀錄")
-                output_lines.append(
-                    f"【{cfg['name']}】美金匯率: {last_val}（最後紀錄於 {last_time}）"
-                )
-            else:
-                output_lines.append(f"【{cfg['name']}】美金匯率: 暫無可用資料")
-
-    if updated_any:
+    try:
+        rate_str, source_name = fetch_usd_to_twd()
+        saved["usd_twd"] = {
+            "rate": rate_str,
+            "source": source_name,
+            "updated_at": now_str,
+        }
         _save_rates(saved)
-
-    return "\n".join(output_lines)
+        return (
+            f"【美金兌台幣 (USD/TWD)】: {rate_str}（即時 / {source_name}）\n"
+            f"更新時間：{now_str}"
+        )
+    except Exception as exc:
+        print(f"[get_rates] 無法取得新匯率: {exc}")
+        if prev and prev.get("rate"):
+            return (
+                f"【美金兌台幣 (USD/TWD)】: {prev['rate']}（最後收盤/紀錄價格）\n"
+                f"最後紀錄時間：{prev.get('updated_at', '未知')}"
+            )
+        return "目前暫無可用匯率資料，請稍後再試。"
 
 
 @app.route("/callback", methods=["POST"])
