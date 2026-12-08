@@ -91,10 +91,12 @@ def _get_twse_stock_codes() -> list[tuple[str, str]]:
     return codes
 
 
-def _get_prev_5days_max_lots(sess: requests.Session, code: str, now_dt: datetime) -> float | None:
-    """取得該股票過去 5 個已收盤交易日的最高成交量（單位：張）。"""
+def _get_prev_5days_volumes(
+    sess: requests.Session, code: str, now_dt: datetime
+) -> list[tuple[str, float]]:
+    """取得該股票過去 5 個已收盤交易日的 (日期, 成交張數) 清單。"""
     today_str = now_dt.strftime("%Y/%m/%d")
-    daily_lots: list[float] = []
+    daily_vols: list[tuple[str, float]] = []
 
     for month_offset in (0, -1, -2):
         params = {
@@ -120,17 +122,23 @@ def _get_prev_5days_max_lots(sess: requests.Session, code: str, now_dt: datetime
                         continue
                 shares = _to_float(row[1])
                 if shares is not None and shares > 0:
-                    daily_lots.append(shares / 1000.0)
+                    daily_vols.append((roc_date, shares / 1000.0))
         except Exception as exc:
             print(f"[歷史量查詢失敗 {code} offset={month_offset}] {exc}")
 
-        if len(daily_lots) >= 5:
+        if len(daily_vols) >= 5:
             break
-        time.sleep(0.2)
+        time.sleep(0.15)
 
-    if len(daily_lots) < 5:
+    return daily_vols[-5:]
+
+
+def _get_prev_5days_max_lots(sess: requests.Session, code: str, now_dt: datetime) -> float | None:
+    """取得該股票過去 5 個已收盤交易日的最高成交量（單位：張）。"""
+    daily_vols = _get_prev_5days_volumes(sess, code, now_dt)
+    if len(daily_vols) < 5:
         return None
-    return max(daily_lots[-5:])
+    return max(lots for _, lots in daily_vols)
 
 
 def fetch_intraday_top_gainers(min_pct: float = MIN_GAIN_PCT) -> list[dict]:
@@ -257,6 +265,67 @@ def get_intraday_gainers_reply() -> str:
         return "目前暫無可用盤中漲幅與量能資料，請稍後再試。"
 
 
+def get_single_stock_reply(code: str) -> str:
+    code = code.strip().upper()
+    now_dt = datetime.now()
+    now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    with requests.Session() as sess:
+        sess.headers.update(HEADERS)
+        try:
+            sess.get("https://mis.twse.com.tw/stock/fibest.jsp", timeout=10)
+        except Exception:
+            pass
+
+        resp = sess.get(
+            TWSE_MIS_URL,
+            params={"ex_ch": f"tse_{code}.tw", "json": "1", "delay": "0"},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        msg_array = (resp.json() or {}).get("msgArray") or []
+        if not msg_array:
+            return f"查無上市代號 {code} 的即時資料。"
+
+        item = msg_array[0]
+        name = str(item.get("n") or "").strip() or code
+        prev_close = _to_float(item.get("y"))
+        last_trade = _to_float(item.get("z"))
+        cur_price = last_trade if last_trade is not None else prev_close
+        today_lots = _to_float(item.get("v"))
+
+        if cur_price is None:
+            return f"{code} {name} 目前無有效股價資料。"
+
+        gain_str = ""
+        if prev_close and prev_close > 0:
+            pct = ((cur_price - prev_close) / prev_close) * 100.0
+            sign = "+" if pct >= 0 else ""
+            gain_str = f"（{sign}{pct:.2f}%）"
+
+        today_vol_str = f"{today_lots:,.0f} 張" if today_lots is not None else "無資料"
+        prev_5d = _get_prev_5days_volumes(sess, code, now_dt)
+
+    lines = [
+        f"【{code} {name}】即時行情",
+        f"即時股價：{cur_price:.2f} {gain_str}",
+        f"今日成交量：{today_vol_str}",
+        "近5日成交量（已收盤）：",
+    ]
+
+    if prev_5d:
+        for d_str, lots in prev_5d:
+            lines.append(f"  • {d_str}：{lots:,.0f} 張")
+        max_5d = max(v for _, v in prev_5d)
+        avg_5d = sum(v for _, v in prev_5d) / len(prev_5d)
+        lines.append(f"近5日最高：{max_5d:,.0f} 張｜均量：{avg_5d:,.0f} 張")
+    else:
+        lines.append("  • 查無近5日歷史成交量資料")
+
+    lines.append(f"查詢時間：{now_str}")
+    return "\n".join(lines)
+
+
 @app.route("/", methods=["GET", "HEAD"])
 def index():
     return "OK", 200
@@ -278,10 +347,16 @@ def callback():
 @handler.add(MessageEvent, message=TextMessage)
 def handle_message(event):
     text = event.message.text.strip()
-    if text in ["漲停", "9", "9%", "漲幅", "上市", "即時", "匯率查詢", "美金"]:
+    if text in ["漲停", "9", "9%"]:
         reply_text = get_intraday_gainers_reply()
+    elif text.isalnum() and 4 <= len(text) <= 6:
+        try:
+            reply_text = get_single_stock_reply(text)
+        except Exception as exc:
+            print(f"[單股查詢失敗 {text}] {exc}")
+            reply_text = f"查詢 {text} 時發生錯誤，請稍後再試。"
     else:
-        reply_text = "請輸入「漲停」、「9%」或「即時」查詢上市盤中漲幅 ≥ 9% 且近5日最高量股票。"
+        reply_text = "請輸入股票代號（如 2330）或「9%」、「9」查詢上市強勢股。"
 
     line_bot_api.reply_message(
         event.reply_token,
