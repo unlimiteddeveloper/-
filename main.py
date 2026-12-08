@@ -35,7 +35,7 @@ def callback():
 # 4. 補上收到文字訊息時的回覆處理
 @handler.add(MessageEvent, message=TextMessage)
 def handle_message(event):
-    if event.message.text.strip() in ["匯率查詢", "美金"]:
+    if event.message.text.strip() in ["匯率查詢", "美金", "interest"]:
         reply_text = get_rates()
     else:
         reply_text = "請輸入「匯率查詢」或「美金」來查詢最新報價。"
