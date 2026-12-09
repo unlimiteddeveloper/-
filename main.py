@@ -4,6 +4,7 @@ from linebot import LineBotApi, WebhookHandler
 from linebot.exceptions import InvalidSignatureError
 from linebot.models import MessageEvent, TextMessage, TextSendMessage
 import stock_bot
+import fx_bot
 
 app = Flask(__name__)
 
@@ -32,6 +33,8 @@ def callback():
 @handler.add(MessageEvent, message=TextMessage)
 def handle_message(event):
     text = event.message.text.strip()
+    if text in ["匯率查詢", "匯率", "美金", "美元"]:
+    reply_text = fx_bot.get_usd_spot_reply()
     if text in ["漲停", "9", "9%"]:
         reply_text = stock_bot.get_intraday_gainers_reply()
     elif text.isalnum() and 4 <= len(text) <= 6:
