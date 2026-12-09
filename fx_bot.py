@@ -49,11 +49,16 @@ def _debug_fetch_urls(bank_name: str, urls: list[str]) -> float | None:
             soup = BeautifulSoup(resp.text, "html.parser")
             for tr in soup.find_all("tr"):
                 row_text = " ".join(tr.get_text(" ", strip=True).split())
-                if "美元" in row_text or "USD" in row_text.upper():
-                    print(f"[{bank_name} TR] {row_text}")
+                if "美元" in row_text or "USD" in row_text.upper() or "銀行買入" in row_text:
+                    print(f"[{bank_name} TR TEXT] {row_text}")
+                    print(f"[{bank_name} TR HTML] {str(tr)[:300]}")
                     nums = re.findall(r"\b(?:2[5-9]|3[0-9]|4[0-5])\.\d{2,4}\b", row_text)
                     if nums:
                         return float(nums[0])
+
+            rate_snippets = re.findall(r".{0,25}(?:2[8-9]|3[0-5])\.\d{2,4}.{0,25}", resp.text)
+            if rate_snippets:
+                print(f"[{bank_name} SNIPPETS] {rate_snippets[:5]}")
 
             full_text = " ".join(soup.get_text(" ", strip=True).split())
             m = re.search(r"(?:美元|USD)[^\d]{0,50}((?:2[5-9]|3[0-9]|4[0-5])\.\d{2,4})", full_text, re.I)
