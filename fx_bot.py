@@ -39,70 +39,47 @@ def _save_cache(data: dict) -> None:
             print(f"[FX 快取寫入失敗] {exc}")
 
 
-def _extract_rate(text: str) -> float | None:
-    m = re.search(r"\b(2[5-9]|3[0-9]|4[0-5])\.\d{1,4}\b", text)
-    if not m:
-        return None
-    try:
-        return float(m.group(0))
-    except ValueError:
-        return None
+def _debug_fetch_urls(bank_name: str, urls: list[str]) -> float | None:
+    for url in urls:
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=10)
+            print(f"[{bank_name}] URL={url} STATUS={resp.status_code} LEN={len(resp.text)}")
+            resp.raise_for_status()
+
+            soup = BeautifulSoup(resp.text, "html.parser")
+            for tr in soup.find_all("tr"):
+                row_text = " ".join(tr.get_text(" ", strip=True).split())
+                if "美元" in row_text or "USD" in row_text.upper():
+                    print(f"[{bank_name} TR] {row_text}")
+                    nums = re.findall(r"\b(?:2[5-9]|3[0-9]|4[0-5])\.\d{2,4}\b", row_text)
+                    if nums:
+                        return float(nums[0])
+
+            full_text = " ".join(soup.get_text(" ", strip=True).split())
+            m = re.search(r"(?:美元|USD)[^\d]{0,50}((?:2[5-9]|3[0-9]|4[0-5])\.\d{2,4})", full_text, re.I)
+            if m:
+                start = max(0, m.start() - 30)
+                end = min(len(full_text), m.end() + 60)
+                print(f"[{bank_name} TEXT] {full_text[start:end]}")
+                return float(m.group(1))
+        except Exception as exc:
+            print(f"[{bank_name} 抓率失敗 {url}] {exc}")
+    return None
 
 
 def fetch_mega_usd_spot_buy() -> float | None:
-    """嘗試抓取兆豐銀行美金即期買進匯率。"""
     urls = [
-        "https://www.megabank.com.tw/personal/foreign-exchange/rate",
-        "https://www.megabank.com.tw/bank/fx/currency-rate",
+        "https://www.megabank.com.tw/personal/savings/foreign-service/forex",
+        "https://www.megabank.com.tw/",
     ]
-    for url in urls:
-        try:
-            resp = requests.get(url, headers=HEADERS, timeout=10)
-            resp.raise_for_status()
-            soup = BeautifulSoup(resp.text, "html.parser")
-
-            for tr in soup.find_all("tr"):
-                row_text = " ".join(tr.get_text(" ", strip=True).split())
-                if "美元" in row_text or "USD" in row_text.upper():
-                    nums = re.findall(r"\b(?:2[5-9]|3[0-9]|4[0-5])\.\d{2,4}\b", row_text)
-                    if nums:
-                        return float(nums[0])
-
-            full_text = " ".join(soup.get_text(" ", strip=True).split())
-            m = re.search(r"(?:美元|USD)[^\d]{0,40}((?:2[5-9]|3[0-9]|4[0-5])\.\d{2,4})", full_text, re.I)
-            if m:
-                return float(m.group(1))
-        except Exception as exc:
-            print(f"[兆豐抓率失敗 {url}] {exc}")
-    return None
+    return _debug_fetch_urls("兆豐", urls)
 
 
 def fetch_taishin_usd_spot_buy() -> float | None:
-    """嘗試抓取台新銀行美金即期買進匯率。"""
     urls = [
-        "https://www.taishinbank.com.tw/TSB/personal/deposit/lookup/currency/",
-        "https://www.taishinbank.com.tw/TSB/personal/common/rate/rate.html",
+        "https://www.taishinbank.com.tw/TSB/personal/trial/foreign/",
     ]
-    for url in urls:
-        try:
-            resp = requests.get(url, headers=HEADERS, timeout=10)
-            resp.raise_for_status()
-            soup = BeautifulSoup(resp.text, "html.parser")
-
-            for tr in soup.find_all("tr"):
-                row_text = " ".join(tr.get_text(" ", strip=True).split())
-                if "美元" in row_text or "USD" in row_text.upper():
-                    nums = re.findall(r"\b(?:2[5-9]|3[0-9]|4[0-5])\.\d{2,4}\b", row_text)
-                    if nums:
-                        return float(nums[0])
-
-            full_text = " ".join(soup.get_text(" ", strip=True).split())
-            m = re.search(r"(?:美元|USD)[^\d]{0,40}((?:2[5-9]|3[0-9]|4[0-5])\.\d{2,4})", full_text, re.I)
-            if m:
-                return float(m.group(1))
-        except Exception as exc:
-            print(f"[台新抓率失敗 {url}] {exc}")
-    return None
+    return _debug_fetch_urls("台新", urls)
 
 
 def get_usd_spot_reply() -> str:
