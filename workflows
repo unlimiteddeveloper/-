@@ -1,14 +1,1 @@
-name: Keep Render Alive
 
-on:
-  schedule:
-    # 每 10 分鐘發送一次請求
-    - cron: '*/10 * * * *'
-  workflow_dispatch:
-
-jobs:
-  ping:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Ping Render App
-        run: curl -sL https://8jb4ee5eqa.onrender.com/ > /dev/null
